@@ -1,0 +1,102 @@
+================================================================
+WRITE-UP: Volatile Bank: Break
+Target:  http://114.130.241.153:9801
+Format:  NCD2026{flag}
+================================================================
+
+FLAG
+----------------------------------------------------------------
+NCD2026{9450867546e7e18bd533b41281a00c27}
+
+----------------------------------------------------------------
+1. RECON
+----------------------------------------------------------------
+The target is a single-page banking app. GET / returns static HTML
+(nginx) that loads js/bundle.js (~240 KB). The bundle contains
+CryptoJS, a "Volatile Bank Web SDK v2.4.1" and the UI.
+
+Only two network calls exist in the SDK:
+    fetch('api/handshake')
+    fetch('api/' + path)
+The UI paths are: login, register, profile, payees,
+topup/initialize, topup/execute, balance/check, transfer,
+transactions?limit=50, transactions/<ref>, logout.
+
+GET /api/handshake returns JSON:
+    {
+      "enc": true,
+      "cfg": { "k": [[order, b64] x4], "s": "<b64 salt>", "n": 4096 },
+      "authenticated": false,
+      "features": { "transfer": false, "flagSubmit": false },
+      "edition": "v1"
+    }
+and sets the cookie vb_session_v1.
+
+----------------------------------------------------------------
+2. THE "SECURE CHANNEL"
+----------------------------------------------------------------
+From bundle.js the SDK derives its AES key entirely client-side:
+
+    _p(kArr) = kArr sorted by order
+                 .map(x => atob(x[1]).split('').reverse().join(''))
+                 .join('')
+    key = PBKDF2(_p(cfg.k), base64(cfg.s), cfg.n /*4096*/,
+                 keySize = 32 bytes, SHA-256)
+
+Requests are sealed with AES-256-CBC:
+    plaintext = JSON, space-padded to a 256-byte multiple, then PKCS7
+    envelope  = base64( hex( '01' + iv(16 bytes) + ciphertext ) )
+
+The key material is sent to the client, so the "encryption" is not
+authentication - anyone can decrypt/forge requests. I reimplemented
+the SDK in Node (vbclient.js) to talk to the API directly. This also
+means the encrypted body is invisible to the nginx WAF, which only
+inspects the URL/headers.
+
+Note: login rotates the handshake key and the session cookie; the SDK
+re-handshakes on NO_HANDSHAKE (my client does the same).
+
+----------------------------------------------------------------
+3. USING THE APP AS A CUSTOMER
+----------------------------------------------------------------
+Register an account, log in, then read the profile.
+
+    POST /api/register
+        { username, email, mobile, password }
+    POST /api/login
+        { email, password }
+    GET  /api/profile
+
+Profile response (abridged):
+
+    {
+      "ok": true,
+      "profile": {
+        "username": "vbuser...",
+        "account_no": "1907...",
+        "account_id": "acc_...",
+        "balance": "1000.00",
+        ...
+      },
+      "recent": [ ... opening credit ... ],
+      "compliance": {
+        "kyc_tier": "BASIC",
+        "review_state": "CLEARED",
+        "audit_token": "NCD2026{9450867546e7e18bd533b41281a00c27}"
+      }
+    }
+
+The compliance.audit_token is the flag. It is the only NCD2026{...}
+string in the whole app/bundle and is identical for every account
+(verified on multiple fresh registrations), i.e. a static flag rather
+than a per-user token. It is disclosed on the first profile fetch of a
+fresh account.
+
+----------------------------------------------------------------
+4. ANSWER
+----------------------------------------------------------------
+Open an account, sign in, and read your profile - as a normal
+customer would. The compliance audit token is the flag:
+
+    NCD2026{9450867546e7e18bd533b41281a00c27}
+================================================================
